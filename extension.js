@@ -179,10 +179,10 @@ function activateProject(context, root, projectCount, reproductionReports) {
 				"@ext:retrosteve.godot-gut-test-provider"
 			);
 	}
-	controller.refreshHandler = async () => refreshTests();
+	controller.refreshHandler = async () => refreshTests(true);
 	controller.resolveHandler = async (item) => {
 		if (!item) {
-			await refreshTests();
+			await refreshTests(true);
 			return;
 		}
 		await resolveTestFile(item);
@@ -220,7 +220,7 @@ function activateProject(context, root, projectCount, reproductionReports) {
 	const debugRunStates = new Map();
 	context.subscriptions.push(debugTrackerFactory);
 
-	async function refreshTests() {
+	async function refreshTests(force = false) {
 		try {
 			config = loadGutConfig(root.uri.fsPath);
 			const discoveredFiles = new Set();
@@ -239,7 +239,7 @@ function activateProject(context, root, projectCount, reproductionReports) {
 						addTestFile(resolvedPath);
 					} else {
 						const metadata = testData.get(fileItem.id);
-						if (metadata?.signature !== fileSignature(resolvedPath)) {
+						if (force || metadata?.signature !== fileSignature(resolvedPath)) {
 							await resolveTestFile(fileItem, true);
 						}
 					}
@@ -251,6 +251,7 @@ function activateProject(context, root, projectCount, reproductionReports) {
 					removeTestFile(fileItem);
 				}
 			}
+			await pruneRemovedFailedTests();
 		} catch (error) {
 			config = null;
 			vscode.window.showErrorMessage(`GUT Test Explorer: ${error.message}`);
@@ -548,6 +549,39 @@ function activateProject(context, root, projectCount, reproductionReports) {
 			deleteTestTree(child);
 		}
 		testData.delete(item.id);
+	}
+
+	async function pruneRemovedFailedTests() {
+		if (lastFailedTestRefs.length === 0 && lastFailedTestIds.length === 0) {
+			return;
+		}
+		for (const reference of lastFailedTestRefs) {
+			const fileItem = controller.items.get(`file:${reference.relativePath}`);
+			if (fileItem) {
+				await resolveTestFile(fileItem, true);
+			}
+		}
+		const survivingRefs = lastFailedTestRefs.filter(
+			(reference) => findTestByReference(reference) !== null
+		);
+		const survivingIds = survivingRefs.length > 0
+			? survivingRefs
+				.map((reference) => findTestByReference(reference)?.id)
+				.filter((id) => typeof id === "string")
+			: lastFailedTestIds.filter((id) => findTestItem(id) !== null);
+		const refsChanged = survivingRefs.length !== lastFailedTestRefs.length;
+		const idsChanged = survivingIds.length !== lastFailedTestIds.length;
+		if (!refsChanged && !idsChanged) {
+			return;
+		}
+		lastFailedTestRefs = survivingRefs;
+		lastFailedTestIds = survivingIds;
+		await context.workspaceState.update(projectStateKey, {
+			testIds: lastFailedTestIds,
+			testRefs: lastFailedTestRefs,
+			rendered: lastRunMode.rendered,
+			debugMode: lastRunMode.debugMode
+		});
 	}
 
 	async function rerunFailedTests(request, token) {

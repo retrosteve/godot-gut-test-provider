@@ -644,6 +644,42 @@ test("test IDs remain stable when methods move and unchanged items are reused", 
 	assert.equal(moved.range.start.line, 4);
 });
 
+test("explicit refresh removes deleted test methods and stale failed references", async () => {
+	const harness = createHarness({
+		workspaceState: new Map([
+			["godotGutTestProvider.lastFailedRun", {
+				testIds: [`test:${sampleFile}:test_removed_method`],
+				testRefs: [{
+					relativePath: sampleFile,
+					methodName: "test_removed_method",
+					innerClassName: ""
+				}],
+				rendered: false,
+				debugMode: false
+			}]
+		])
+	});
+	const file = harness.controller.items.get(`file:${sampleFile}`);
+	await harness.controller.resolveHandler(file);
+	const removedId = `test:${sampleFile}:test_removed_method`;
+	assert.equal([...file.children.values()].some((item) => item.id === removedId), false);
+
+	fs.writeFileSync(
+		path.join(projectPath, sampleFile),
+		`extends GutTest\n\nfunc ${sampleMethod}() -> void:\n\tassert_true(true)\n`
+	);
+	await harness.controller.refreshHandler();
+
+	assert.equal(
+		[...file.children.values()].some((item) => item.label === "test_removed_method"),
+		false
+	);
+	assert.equal(
+		[...file.children.values()].some((item) => item.label === sampleMethod),
+		true
+	);
+});
+
 test("multi-root workspaces create isolated controllers for each GUT project", async () => {
 	const harness = createHarness({ additionalProject: true });
 	assert.equal(harness.controllers.length, 2);
