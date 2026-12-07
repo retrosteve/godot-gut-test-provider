@@ -2,7 +2,7 @@
   "name": "godot-gut-test-provider",
   "displayName": "GUT Test Explorer",
   "description": "VS Code Test Explorer integration for the third-party Godot Unit Test (GUT) add-on.",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "publisher": "retrosteve",
   "repository": {
     "type": "git",
@@ -45,6 +45,7 @@
           "type": "number",
           "default": 120,
           "minimum": 1,
+          "maximum": 2147483,
           "description": "Maximum time allowed for a non-debug GUT test invocation."
         },
         "gutTestProvider.repeatFailedCount": {

@@ -28,6 +28,10 @@ not to this provider; this provider's package remains separately marked
 
 The provider reads `.gutconfig.json` when present. Without it, it searches
 `res://tests` for `test_*.gd` files and does not recurse into subdirectories.
+The provider watches config create, change, and delete events. Deleting
+`.gutconfig.json` restores the defaults; malformed or invalid config values
+produce an actionable Test Explorer error instead of ambiguous discovery
+failures.
 
 ## Build and install
 
@@ -52,7 +56,8 @@ particular game project.
 ## Settings
 
 - `gutTestProvider.godotPath`: optional Godot executable path.
-- `gutTestProvider.timeoutSeconds`: maximum duration for a non-debug GUT run.
+- `gutTestProvider.timeoutSeconds`: maximum duration for a non-debug GUT run
+  (1-2147483 seconds).
 - `gutTestProvider.repeatFailedCount`: number of attempts made by **Repeat
   Failed** (2-20, default 3).
 - `gutTestProvider.breakOnFailure`: pause the Debug profile at GUT's assertion

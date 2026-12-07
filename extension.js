@@ -12,6 +12,7 @@ const CONTROLLER_ID = "godotGutTests";
 const CONTROLLER_LABEL = "GUT";
 const GUT_SCRIPT = "res://addons/gut/gut_cmdln.gd";
 const OUTPUT_LIMIT = 100000;
+const MAX_TIMEOUT_SECONDS = Math.floor(0x7fffffff / 1000);
 
 function activate(context) {
 	const roots = findGodotProjects();
@@ -254,6 +255,8 @@ function activateProject(context, root, projectCount, reproductionReports) {
 			await pruneRemovedFailedTests();
 		} catch (error) {
 			config = null;
+			testData.clear();
+			controller.items.replace([]);
 			vscode.window.showErrorMessage(`GUT Test Explorer: ${error.message}`);
 		}
 	}
@@ -1595,6 +1598,7 @@ function activateProject(context, root, projectCount, reproductionReports) {
 		);
 		configWatcher.onDidCreate(onConfigChange);
 		configWatcher.onDidChange(onConfigChange);
+		configWatcher.onDidDelete(onConfigChange);
 		watchers = [fileWatcher, configWatcher];
 	}
 
@@ -1606,7 +1610,7 @@ function activateProject(context, root, projectCount, reproductionReports) {
 	}
 
 	async function onConfigChange() {
-		await refreshTests();
+		await refreshTests(true);
 		setWatchers();
 		notifyContinuousChange();
 	}
@@ -1649,8 +1653,7 @@ function activateProject(context, root, projectCount, reproductionReports) {
 
 	function fileSignature(filePath) {
 		try {
-			const stat = fs.statSync(filePath);
-			return `${stat.size}:${stat.mtimeMs}`;
+			return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
 		} catch {
 			return "";
 		}
@@ -2078,10 +2081,19 @@ function activateProject(context, root, projectCount, reproductionReports) {
 			};
 			const stdoutDecoder = new StringDecoder("utf8");
 			const stderrDecoder = new StringDecoder("utf8");
+			let timedOut = false;
+			let forceKillTimer = null;
 			const timeout = setTimeout(() => {
+				timedOut = true;
+				forceKillTimer = setTimeout(() => {
+					processHandle.kill("SIGKILL");
+				}, 1000);
 				processHandle.kill();
 			}, timeoutSeconds * 1000);
 			const cancelSubscription = token.onCancellationRequested(() => {
+				forceKillTimer = setTimeout(() => {
+					processHandle.kill("SIGKILL");
+				}, 1000);
 				processHandle.kill();
 			});
 
@@ -2091,6 +2103,7 @@ function activateProject(context, root, projectCount, reproductionReports) {
 				if (!settled) {
 					settled = true;
 					clearTimeout(timeout);
+					clearTimeout(forceKillTimer);
 					cancelSubscription.dispose();
 					reject(new Error(`Could not start Godot: ${error.message}`));
 				}
@@ -2101,6 +2114,7 @@ function activateProject(context, root, projectCount, reproductionReports) {
 				}
 				settled = true;
 				clearTimeout(timeout);
+				clearTimeout(forceKillTimer);
 				cancelSubscription.dispose();
 				append(stdoutDecoder.end());
 				append(stderrDecoder.end());
@@ -2108,7 +2122,7 @@ function activateProject(context, root, projectCount, reproductionReports) {
 					exitCode: typeof exitCode === "number" ? exitCode : 1,
 					signal,
 					output,
-					timedOut: !token.isCancellationRequested && exitCode === null
+					timedOut
 				});
 			});
 		});
@@ -2124,7 +2138,48 @@ function activateProject(context, root, projectCount, reproductionReports) {
 		const configPath = path.join(projectPath, ".gutconfig.json");
 		let parsed = {};
 		if (fs.existsSync(configPath)) {
-			parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+			let contents;
+			try {
+				contents = fs.readFileSync(configPath, "utf8");
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				throw new Error(`Could not read .gutconfig.json: ${message}`);
+			}
+			try {
+				parsed = JSON.parse(contents);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				throw new Error(`.gutconfig.json contains invalid JSON: ${message}`);
+			}
+		}
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+			throw new Error(".gutconfig.json must contain a JSON object.");
+		}
+		if (parsed.dirs !== undefined) {
+			if (
+				!Array.isArray(parsed.dirs) ||
+				parsed.dirs.some(
+					(entry) => typeof entry !== "string" || entry.trim().length === 0
+				)
+			) {
+				throw new Error('.gutconfig.json "dirs" must be an array of non-empty strings.');
+			}
+		}
+		if (
+			parsed.include_subdirs !== undefined &&
+			typeof parsed.include_subdirs !== "boolean"
+		) {
+			throw new Error('.gutconfig.json "include_subdirs" must be a boolean.');
+		}
+		for (const [key, defaultValue] of [
+			["prefix", "test_"],
+			["suffix", ".gd"],
+			["inner_class_prefix", "Test"]
+		]) {
+			if (parsed[key] !== undefined && typeof parsed[key] !== "string") {
+				throw new Error(`.gutconfig.json "${key}" must be a string.`);
+			}
+			parsed[key] ??= defaultValue;
 		}
 		const directories = (parsed.dirs ?? ["res://tests"]).map((entry) =>
 			resolveProjectPath(projectPath, entry)
@@ -2133,13 +2188,23 @@ function activateProject(context, root, projectCount, reproductionReports) {
 			"gutTestProvider",
 			root.uri
 		);
+		const timeoutSeconds = providerConfiguration.get("timeoutSeconds", 120);
+		if (
+			!Number.isInteger(timeoutSeconds) ||
+			timeoutSeconds < 1 ||
+			timeoutSeconds > MAX_TIMEOUT_SECONDS
+		) {
+			throw new Error(
+				`gutTestProvider.timeoutSeconds must be an integer from 1 to ${MAX_TIMEOUT_SECONDS}.`
+			);
+		}
 		return {
 			directories,
 			includeSubdirs: parsed.include_subdirs ?? false,
 			prefix: parsed.prefix ?? "test_",
 			suffix: parsed.suffix ?? ".gd",
 			innerClassPrefix: parsed.inner_class_prefix ?? "Test",
-			timeoutSeconds: providerConfiguration.get("timeoutSeconds", 120),
+			timeoutSeconds,
 			additionalArguments: readAdditionalArguments(providerConfiguration),
 			environment: readEnvironment(providerConfiguration)
 		};
@@ -2166,8 +2231,10 @@ function activateProject(context, root, projectCount, reproductionReports) {
 			"-b",
 			"-gconfig",
 			"-gtest",
+			"-ginner_class",
 			"-gunit_test_name",
 			"-gjunit_xml_file",
+			"-gdisable_colors",
 			"-gexit"
 		];
 		for (const argument of value) {

@@ -102,7 +102,9 @@ function createHarness({
 	additionalProject = false,
 	innerClassSource = "",
 	innerClassPrefix = "Test",
-	startupError = ""
+	startupError = "",
+	gutConfigText = null,
+	timeoutExitCode = null
 } = {}) {
 	const profiles = [];
 	const launches = [];
@@ -128,11 +130,12 @@ function createHarness({
 	);
 	fs.writeFileSync(
 		path.join(projectPath, ".gutconfig.json"),
-		JSON.stringify({
-			dirs: ["res://tests"],
-			include_subdirs: true,
-			inner_class_prefix: innerClassPrefix
-		})
+		gutConfigText ??
+			JSON.stringify({
+				dirs: ["res://tests"],
+				include_subdirs: true,
+				inner_class_prefix: innerClassPrefix
+			})
 	);
 	const token = {
 		isCancellationRequested: false,
@@ -343,7 +346,11 @@ function createHarness({
 		const handle = new EventEmitter();
 		handle.stdout = new EventEmitter();
 		handle.stderr = new EventEmitter();
-		handle.kill = () => handle.emit("close", null, "SIGTERM");
+		handle.kill = () => handle.emit(
+			"close",
+			timeoutExitCode,
+			timeoutExitCode === null ? "SIGTERM" : null
+		);
 		if (hang) {
 			queueMicrotask(() =>
 				handle.stdout.emit("data", Buffer.from(streamedOutput ?? "GUT is waiting\n"))
@@ -680,6 +687,187 @@ test("explicit refresh removes deleted test methods and stale failed references"
 	);
 });
 
+test("malformed .gutconfig.json reports a clear error", async () => {
+	const harness = createHarness({ gutConfigText: "{ invalid json" });
+	assert.ok(
+		harness.errors.some((message) =>
+			message.includes(".gutconfig.json contains invalid JSON")
+		)
+	);
+	assert.equal(harness.controller.items.size, 0);
+});
+
+test("invalid .gutconfig.json value types report clear errors", async () => {
+	const invalidConfigs = [
+		[{ dirs: "res://tests" }, '.gutconfig.json "dirs" must be an array'],
+		[{ include_subdirs: "yes" }, '.gutconfig.json "include_subdirs" must be a boolean'],
+		[{ prefix: 123 }, '.gutconfig.json "prefix" must be a string'],
+		[{ suffix: null }, '.gutconfig.json "suffix" must be a string'],
+		[{ inner_class_prefix: [] }, '.gutconfig.json "inner_class_prefix" must be a string']
+	];
+	for (const [config, expectedError] of invalidConfigs) {
+		const harness = createHarness({
+			gutConfigText: JSON.stringify(config)
+		});
+		assert.ok(
+			harness.errors.some((message) => message.includes(expectedError)),
+			expectedError
+		);
+		assert.equal(harness.controller.items.size, 0);
+	}
+});
+
+test("invalid timeoutSeconds reports a clear error", async () => {
+	for (const timeoutSeconds of [0, -1, 1.5, "fast", 2147484]) {
+		const harness = createHarness({ timeoutSeconds });
+		assert.ok(
+			harness.errors.some((message) =>
+				message.includes("gutTestProvider.timeoutSeconds must be an integer from 1 to 2147483")
+			)
+		);
+		assert.equal(harness.controller.items.size, 0);
+	}
+});
+
+test("deleting .gutconfig.json restores default test discovery", async () => {
+	const harness = createHarness({
+		gutConfigText: JSON.stringify({ dirs: ["res://missing-tests"] })
+	});
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(harness.controller.items.size, 0);
+
+	fs.unlinkSync(path.join(projectPath, ".gutconfig.json"));
+	await harness.fileWatchers[1].deleted({
+		fsPath: path.join(projectPath, ".gutconfig.json")
+	});
+
+	assert.ok(harness.controller.items.get(`file:${sampleFile}`));
+});
+
+test("config directory changes add and remove test files", async () => {
+	const harness = createHarness();
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.ok(harness.controller.items.get(`file:${sampleFile}`));
+
+	fs.writeFileSync(
+		path.join(projectPath, ".gutconfig.json"),
+		JSON.stringify({ dirs: ["res://missing-tests"] })
+	);
+	await harness.fileWatchers[1].changed({
+		fsPath: path.join(projectPath, ".gutconfig.json")
+	});
+	assert.equal(harness.controller.items.get(`file:${sampleFile}`), undefined);
+
+	fs.writeFileSync(
+		path.join(projectPath, ".gutconfig.json"),
+		JSON.stringify({ dirs: ["res://tests"] })
+	);
+	await harness.fileWatchers[1].changed({
+		fsPath: path.join(projectPath, ".gutconfig.json")
+	});
+	assert.ok(harness.controller.items.get(`file:${sampleFile}`));
+});
+
+test("config inner-class prefix changes re-resolve existing suites", async () => {
+	const harness = createHarness({
+		innerClassPrefix: "Test",
+		innerClassSource:
+			"class TestNested:\n\textends GutTest\n\tfunc test_nested_passes() -> void:\n\t\tassert_true(true)\n"
+	});
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	const file = harness.controller.items.get(`file:${sampleFile}`);
+	await harness.controller.resolveHandler(file);
+	assert.ok([...file.children.values()].some((item) => item.label === "TestNested"));
+
+	fs.writeFileSync(
+		path.join(projectPath, ".gutconfig.json"),
+		JSON.stringify({
+			dirs: ["res://tests"],
+			include_subdirs: true,
+			inner_class_prefix: "Spec"
+		})
+	);
+	await harness.fileWatchers[1].changed({
+		fsPath: path.join(projectPath, ".gutconfig.json")
+	});
+	assert.equal(
+		[...file.children.values()].some((item) => item.label === "TestNested"),
+		false
+	);
+
+	fs.writeFileSync(
+		path.join(projectPath, ".gutconfig.json"),
+		JSON.stringify({
+			dirs: ["res://tests"],
+			include_subdirs: true,
+			inner_class_prefix: "Test"
+		})
+	);
+	await harness.fileWatchers[1].changed({
+		fsPath: path.join(projectPath, ".gutconfig.json")
+	});
+	assert.ok([...file.children.values()].some((item) => item.label === "TestNested"));
+});
+
+test("invalid runtime config removes stale test items", async () => {
+	const harness = createHarness();
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.ok(harness.controller.items.get(`file:${sampleFile}`));
+
+	fs.writeFileSync(path.join(projectPath, ".gutconfig.json"), "{ invalid json");
+	await harness.fileWatchers[1].changed({
+		fsPath: path.join(projectPath, ".gutconfig.json")
+	});
+
+	assert.equal(harness.controller.items.size, 0);
+	assert.ok(
+		harness.errors.some((message) =>
+			message.includes(".gutconfig.json contains invalid JSON")
+		)
+	);
+});
+
+test("renaming a test file updates test discovery", async () => {
+	const harness = createHarness();
+	const renamedFile = "tests/test_renamed.gd";
+	fs.renameSync(
+		path.join(projectPath, sampleFile),
+		path.join(projectPath, renamedFile)
+	);
+
+	await harness.controller.refreshHandler();
+
+	assert.equal(harness.controller.items.get(`file:${sampleFile}`), undefined);
+	assert.ok(harness.controller.items.get(`file:${renamedFile}`));
+	fs.renameSync(
+		path.join(projectPath, renamedFile),
+		path.join(projectPath, sampleFile)
+	);
+});
+
+test("renaming an inner test class updates suite discovery", async () => {
+	const harness = createHarness({
+		innerClassPrefix: "Spec",
+		innerClassSource:
+			"class SpecNested:\n\textends GutTest\n\tfunc test_nested_passes() -> void:\n\t\tassert_true(true)\n"
+	});
+	const file = harness.controller.items.get(`file:${sampleFile}`);
+	await harness.controller.resolveHandler(file);
+	assert.ok([...file.children.values()].some((item) => item.label === "SpecNested"));
+
+	fs.writeFileSync(
+		path.join(projectPath, sampleFile),
+		`extends GutTest\n\nfunc ${sampleMethod}() -> void:\n\tassert_true(true)\n\nfunc ${secondMethod}() -> void:\n\tassert_true(true)\nclass SpecRenamed:\n\textends GutTest\n\tfunc test_nested_passes() -> void:\n\t\tassert_true(true)\n`
+	);
+	await harness.controller.refreshHandler();
+
+	assert.equal(
+		[...file.children.values()].some((item) => item.label === "SpecNested"),
+		false
+	);
+	assert.ok([...file.children.values()].some((item) => item.label === "SpecRenamed"));
+});
+
 test("multi-root workspaces create isolated controllers for each GUT project", async () => {
 	const harness = createHarness({ additionalProject: true });
 	assert.equal(harness.controllers.length, 2);
@@ -776,7 +964,7 @@ test("GUT startup errors link to source locations inside the project", async () 
 });
 
 test("Godot timeouts are reported as errors", async () => {
-	const harness = createHarness({ hang: true, timeoutSeconds: 1 });
+	const harness = createHarness({ hang: true, timeoutSeconds: 1, timeoutExitCode: 0 });
 	const result = await harness.run("Rendered", "test");
 	assert.equal(result.status, "errored");
 	assert.match(result.message.message, /timed out after 1 seconds/);
@@ -1213,17 +1401,24 @@ test("Debug profile forwards environment variables through its launcher", async 
 });
 
 test("additional arguments cannot override provider-managed GUT options", async () => {
-	const harness = createHarness({ additionalArguments: ["-gtest=res://other.gd"] });
-	assert.ok(
-		harness.errors.some((message) =>
-			message.includes('cannot override the provider-managed argument "-gtest"')
-		)
-	);
-	assert.ok(
-		harness.controller.items.size === 0,
-		"Invalid configuration should prevent test discovery."
-	);
-	assert.equal(harness.launches.length, 0);
+	for (const argument of [
+		"-gtest=res://other.gd",
+		"-ginner_class=Other",
+		"-gdisable_colors"
+	]) {
+		const harness = createHarness({ additionalArguments: [argument] });
+		const flag = argument.split("=")[0];
+		assert.ok(
+			harness.errors.some((message) =>
+				message.includes(`cannot override the provider-managed argument "${flag}"`)
+			)
+		);
+		assert.ok(
+			harness.controller.items.size === 0,
+			"Invalid configuration should prevent test discovery."
+		);
+		assert.equal(harness.launches.length, 0);
+	}
 });
 
 test("Debug profile explains when the GUT failure hook is incompatible", async () => {
